@@ -19,9 +19,59 @@ from __future__ import annotations
 
 import io
 import logging
+import re
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
+
+# ── Lọc nhiễu cho vector cluster ──────────────────────────────────────────────
+# Công thức toán trong đề Word được vẽ một phần bằng vector (gạch phân số, dấu
+# ngoặc lớn, dấu căn). `_cluster_drawings` gộp tham lam nên các nét rời rạc của
+# nhiều công thức trên cùng một dòng có thể dính thành MỘT khối rộng gần hết
+# trang — khối đó bao trọn chữ của câu hỏi chứ không phải hình.
+#
+# Không thể lọc bằng "có chữ bên trong hay không": bảng biến thiên vẽ vector
+# cũng đầy số và ký hiệu. Dấu hiệu phân biệt đáng tin hơn là khối đó có chứa
+# MỐC CÂU HỎI hoặc DANH SÁCH ĐÁP ÁN — hai thứ chỉ có ở phần thân đề.
+_ANCHOR_IN_REGION = re.compile(r"\b(C[âaÂA]u|B[àaÀA]i)\s*\d{1,2}\s*[:.\)]", re.UNICODE)
+_OPTION_IN_REGION = re.compile(r"(?:^|\s)([A-D])[.\)]\s", re.UNICODE)
+_MIN_OPTIONS_FOR_BODY_TEXT = 2
+
+
+def _page_text_lines(page) -> list[tuple[object, str]]:
+    """Các dòng chữ của trang: [(Rect, text), …]. Tính 1 lần cho mỗi trang —
+    ``get_text("dict")`` khá đắt, còn một trang có thể có nhiều vector cluster."""
+    import fitz
+
+    lines: list[tuple[object, str]] = []
+    for block in page.get_text("dict")["blocks"]:
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            text = "".join(s["text"] for s in line.get("spans", []))
+            lines.append((fitz.Rect(line["bbox"]), text))
+    return lines
+
+
+def _region_is_body_text(page, rect, lines: list[tuple[object, str]] | None = None) -> bool:
+    """Vùng vector này thực chất là chữ của đề bài, không phải hình?
+
+    ``lines`` là kết quả ``_page_text_lines(page)`` đã tính sẵn (nếu có).
+    """
+    if lines is None:
+        lines = _page_text_lines(page)
+
+    text_parts: list[str] = []
+    for line_rect, line_text in lines:
+        overlap = line_rect & rect
+        # Chỉ tính dòng nằm PHẦN LỚN bên trong vùng, tránh dòng chỉ chạm mép.
+        if overlap.is_valid and overlap.get_area() > 0.6 * max(line_rect.get_area(), 1):
+            text_parts.append(line_text)
+
+    text = " ".join(text_parts)
+    if _ANCHOR_IN_REGION.search(text):
+        return True
+    return len(_OPTION_IN_REGION.findall(text)) >= _MIN_OPTIONS_FOR_BODY_TEXT
 
 # Minimum image dimensions to filter out noise (icons, bullets, watermarks)
 MIN_WIDTH = 60   # pixels
@@ -78,7 +128,7 @@ def extract_images_from_pdf(
     min_width: int = MIN_WIDTH,
     min_height: int = MIN_HEIGHT,
     min_area: int = MIN_AREA,
-    max_pages: int = 10,
+    max_pages: int | None = None,
 ) -> list[ExtractedImage]:
     """Extract all meaningful images from a PDF.
 
@@ -88,8 +138,10 @@ def extract_images_from_pdf(
         Raw PDF file content.
     min_width, min_height, min_area : int
         Minimum dimensions to filter noise images.
-    max_pages : int
-        Maximum pages to process.
+    max_pages : int, optional
+        Maximum pages to process. Mặc định lấy ``settings.MAX_EXAM_PAGES`` —
+        phải khớp với số trang mà OCR quét, nếu không hình ở các trang cuối
+        sẽ bị bỏ sót và câu hỏi có hình phải fallback về ảnh nguyên trang.
 
     Returns
     -------
@@ -101,6 +153,11 @@ def extract_images_from_pdf(
     except ImportError:
         logger.error("PyMuPDF not installed. Run: pip install PyMuPDF")
         return []
+
+    if max_pages is None:
+        from app.config import get_settings
+
+        max_pages = get_settings().MAX_EXAM_PAGES
 
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     n_pages = min(len(doc), max_pages)
@@ -169,10 +226,23 @@ def extract_images_from_pdf(
         if drawings and len(drawings) >= 3:
             # Group nearby drawings into clusters (likely one graph)
             clusters = _cluster_drawings(drawings, page_width, page_height)
+            page_lines = None  # tính lười, chỉ khi có cluster đủ lớn
             for cluster_idx, cluster_rect in enumerate(clusters):
                 cw = cluster_rect.width
                 ch = cluster_rect.height
                 if cw < min_width or ch < min_height or cw * ch < min_area:
+                    continue
+
+                # Bỏ khối thực chất là chữ đề bài bị các nét vector của công
+                # thức gộp nhầm thành một vùng — gửi lên VLM chỉ tốn token và
+                # làm nhiễu, vì nội dung đó đã có trong text OCR rồi.
+                if page_lines is None:
+                    page_lines = _page_text_lines(page)
+                if _region_is_body_text(page, cluster_rect, page_lines):
+                    logger.debug(
+                        "🧹 Bỏ vector cluster trang %d (là chữ đề bài, không phải hình)",
+                        page_num + 1,
+                    )
                     continue
 
                 # Render this region as a high-DPI image

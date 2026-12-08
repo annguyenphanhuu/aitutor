@@ -18,12 +18,22 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from difflib import SequenceMatcher
 
 from openai import AsyncOpenAI
 from app.config import get_settings
+from app.ocr.layout import question_number_of
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
+
+# Mốc bắt đầu câu hỏi trong text OCR: "Câu 5:", "**Câu 5.**", "Bài 3)" ở đầu dòng.
+_QUESTION_START = re.compile(
+    r"^[ \t*_#>]*(?:C[âa]u|B[àa]i)\s*\d{1,3}\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+_PAGE_MARKER = re.compile(r"\[Trang \d+\]")
 
 SPLITTER_PROMPT = """\
 Bạn là công cụ tách câu hỏi từ đề thi Toán 12.
@@ -92,6 +102,19 @@ class QuestionSplitter:
     # gpt-5.4-mini has ~128k token context but long input causes truncation in output
     MAX_CHARS_PER_CHUNK = 12_000
 
+    # Overlap giữa 2 chunk liền kề = chép NGUYÊN câu hỏi cuối của chunk trước
+    # (từ mốc "Câu N" cuối cùng tới hết chunk) sang đầu chunk sau. Nhờ vậy câu
+    # vắt qua ranh giới luôn có ít nhất một bản đầy đủ — đúng cái quy tắc 9
+    # trong SPLITTER_PROMPT muốn. Không chép "N ký tự cuối": cắt giữa câu sẽ
+    # sinh ra ở chunk sau một "câu" cụt đầu, bị giải như một câu riêng.
+    # Câu cuối dài hơn ngưỡng này thì bỏ overlap (không chép được trọn câu).
+    MAX_OVERLAP_CHARS = 3_000
+
+    # Hai bản trích của cùng một câu (từ 2 chunk) được coi là trùng nếu cùng số
+    # câu và phần đầu nội dung giống nhau ít nhất ngần này.
+    _SAME_QUESTION_HEAD_CHARS = 80
+    _SAME_QUESTION_MIN_RATIO = 0.6
+
     async def split(self, raw_ocr_text: str) -> list[dict]:
         """Split OCR text into list of question dicts.
 
@@ -110,44 +133,144 @@ class QuestionSplitter:
 
         # Chunk nếu text quá dài
         if len(raw_ocr_text) > self.MAX_CHARS_PER_CHUNK:
-            chunks = self._split_into_chunks(raw_ocr_text)
+            chunks, clean_boundaries = self._plan_chunks(raw_ocr_text)
+            # Chia theo "Phần" thì ranh giới chunk trùng ranh giới câu → không
+            # cần overlap. Chia theo trang / cắt cứng thì câu có thể vắt qua.
+            if not clean_boundaries:
+                chunks = self._apply_overlap(chunks)
             logger.info(
-                "📄 OCR text dài (%d chars) → chia %d chunks để split",
-                len(raw_ocr_text), len(chunks),
+                "📄 OCR text dài (%d chars) → chia %d chunks (overlap=%s) để split",
+                len(raw_ocr_text), len(chunks), not clean_boundaries,
             )
             # Process chunks song song
             import asyncio
             chunk_results = await asyncio.gather(
                 *[self._split_chunk(chunk) for chunk in chunks]
             )
-            # Merge, bỏ duplicates theo question_type + question_number
-            merged = []
-            seen = set()
-            for chunk_qs in chunk_results:
-                for q in chunk_qs:
-                    key = (q.get("question_type", ""), q.get("question_number", ""))
-                    if key not in seen:
-                        seen.add(key)
-                        merged.append(q)
+            merged = self._merge_chunk_results(chunk_results)
             logger.info("📋 Merged: %d unique questions from %d chunks", len(merged), len(chunks))
             return merged
 
         return await self._split_chunk(raw_ocr_text)
 
+    def _merge_chunk_results(self, chunk_results: list[list[dict]]) -> list[dict]:
+        """Gộp kết quả các chunk theo thứ tự, bỏ bản trùng.
+
+        Hai loại trùng:
+
+        1. **Câu vắt ranh giới** (do overlap): câu CUỐI của chunk trước và câu
+           ĐẦU của chunk sau là cùng một câu. Hai lần gọi LLM hiếm khi trả về
+           nội dung giống nhau từng ký tự (``x^2`` vs ``x^{2}``…), nên so bằng
+           số câu + độ giống phần đầu, rồi giữ bản DÀI hơn — bản ở chunk trước
+           thường bị cụt đuôi.
+        2. **Trùng nội dung y hệt** ở bất kỳ đâu (sau khi chuẩn hoá khoảng trắng).
+
+        KHÔNG dedup theo (question_type, question_number): số thứ tự câu
+        RESTART ở mỗi phần của đề THPT (Phần I: Câu 1–12, Phần II: Câu 1–4,
+        Phần III: Câu 1–6) và lặp lại lần nữa ở đề 2 mã — key đó âm thầm xoá
+        các câu hợp lệ.
+        """
+        merged: list[dict] = []
+        seen: set[str] = set()
+
+        for chunk_qs in chunk_results:
+            chunk_qs = list(chunk_qs)
+
+            if merged and chunk_qs and self._is_same_question(merged[-1], chunk_qs[0]):
+                first = chunk_qs.pop(0)
+                if len(first.get("content") or "") > len(merged[-1].get("content") or ""):
+                    merged[-1] = first
+                    key = self._content_key(first.get("content", ""))
+                    if key:
+                        seen.add(key)
+
+            for q in chunk_qs:
+                key = self._content_key(q.get("content", ""))
+                if key:
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                # Câu rỗng nội dung vẫn giữ — không có gì để so trùng.
+                merged.append(q)
+
+        return merged
+
+    @classmethod
+    def _is_same_question(cls, a: dict, b: dict) -> bool:
+        """Hai bản trích (từ 2 chunk liền kề) có phải cùng một câu không?"""
+        num_a = question_number_of(a.get("question_number"))
+        if num_a is None or num_a != question_number_of(b.get("question_number")):
+            return False
+
+        content_a = cls._content_key(a.get("content", ""))
+        content_b = cls._content_key(b.get("content", ""))
+        if not content_a or not content_b:
+            return False
+
+        head = min(len(content_a), len(content_b), cls._SAME_QUESTION_HEAD_CHARS)
+        ratio = SequenceMatcher(None, content_a[:head], content_b[:head]).ratio()
+        return ratio >= cls._SAME_QUESTION_MIN_RATIO
+
+    @staticmethod
+    def _content_key(content: str) -> str:
+        """Khoá dedup: nội dung câu hỏi đã chuẩn hoá khoảng trắng + lowercase."""
+        return re.sub(r"\s+", " ", content or "").strip().lower()
+
+    def _apply_overlap(self, chunks: list[str]) -> list[str]:
+        """Chép nguyên câu hỏi cuối của mỗi chunk sang đầu chunk kế tiếp.
+
+        Kèm theo marker ``[Trang X]`` gần nhất phía trước câu đó, để LLM ở
+        chunk sau vẫn ghi đúng ``figure_pages`` cho câu vắt trang.
+        """
+        if len(chunks) < 2:
+            return chunks
+
+        overlapped = [chunks[0]]
+        for prev, cur in zip(chunks, chunks[1:]):
+            tail = self._last_question_tail(prev)
+            overlapped.append(f"{tail}\n{cur}" if tail else cur)
+        return overlapped
+
+    def _last_question_tail(self, chunk: str) -> str:
+        """Đoạn từ mốc câu hỏi cuối cùng tới hết chunk ("" nếu không dùng được)."""
+        starts = [m.start() for m in _QUESTION_START.finditer(chunk)]
+        if not starts:
+            return ""
+
+        tail = chunk[starts[-1]:].strip()
+        if len(tail) > self.MAX_OVERLAP_CHARS:
+            return ""
+
+        page_markers = _PAGE_MARKER.findall(chunk[: starts[-1]])
+        if page_markers:
+            tail = f"{page_markers[-1]}\n{tail}"
+        return tail
+
     def _split_into_chunks(self, text: str) -> list[str]:
+        """Chia text thành các chunk ≤ MAX_CHARS_PER_CHUNK (xem ``_plan_chunks``)."""
+        return self._plan_chunks(text)[0]
+
+    def _plan_chunks(self, text: str) -> tuple[list[str], bool]:
         """Chia text theo section markers (Phần 1/2/3) hoặc page boundaries.
 
         Ưu tiên:
           1. Tách theo "Phần 1", "Phần 2", "Phần 3" (cấu trúc đề THPT QG)
           2. Nếu không có → tách theo [Trang X] markers
           3. Nếu vẫn không → tách theo MAX_CHARS_PER_CHUNK cứng
-        """
-        import re
 
-        # Thử tách theo section markers
+        Returns
+        -------
+        (chunks, clean_boundaries)
+            ``clean_boundaries`` = True khi chia theo "Phần": ranh giới chunk
+            trùng ranh giới câu hỏi nên không cần overlap.
+        """
+        # Thử tách theo section markers. Chỉ nhận "Phần N" ĐẦU DÒNG: cụm
+        # "phần 2" giữa câu chữ ("…chia thành phần 2 …") mà bị coi là tiêu đề
+        # thì ranh giới chunk rơi vào giữa câu hỏi, trong khi nhánh này được
+        # tin là ranh giới sạch (không overlap).
         section_pattern = re.compile(
-            r"(?=(?:PHẦN|Phần|phần)\s+(?:[IVX]+|\d+)[\s\.\:\—\-])",
-            re.IGNORECASE,
+            r"(?=^[ \t*#_>]*(?:PHẦN|Phần|phần)\s+(?:[IVX]+|\d+)[\s\.\:\—\-])",
+            re.IGNORECASE | re.MULTILINE,
         )
         sections = section_pattern.split(text)
         sections = [s.strip() for s in sections if s.strip()]
@@ -166,7 +289,7 @@ class QuestionSplitter:
             if current:
                 chunks.append(current)
             if chunks:
-                return chunks
+                return chunks, True
 
         # Thử tách theo [Trang X] markers
         page_pattern = re.compile(r"(?=\[Trang \d+\])")
@@ -186,7 +309,7 @@ class QuestionSplitter:
             if current:
                 chunks.append(current)
             if chunks:
-                return chunks
+                return chunks, False
 
         # Fallback: tách cứng theo MAX_CHARS_PER_CHUNK (tìm điểm ngắt tại dòng mới)
         chunks = []
@@ -200,7 +323,7 @@ class QuestionSplitter:
                     end = newline_pos
             chunks.append(text[start:end].strip())
             start = end
-        return [c for c in chunks if c]
+        return [c for c in chunks if c], False
 
     async def _split_chunk(self, chunk_text: str) -> list[dict]:
         """Gọi LLM để split một chunk text. Internal helper."""
@@ -321,6 +444,9 @@ class QuestionSplitter:
                 questions.append({
                     "question_number": f"Câu {num}",
                     "question_type": "mcq",
+                    "has_figure": False,
+                    "figure_description": None,
+                    "figure_pages": [],
                     "content": content,
                 })
             i += 2
@@ -330,6 +456,9 @@ class QuestionSplitter:
             questions = [{
                 "question_number": "Câu 1",
                 "question_type": "essay",
+                "has_figure": False,
+                "figure_description": None,
+                "figure_pages": [],
                 "content": text.strip(),
             }]
 

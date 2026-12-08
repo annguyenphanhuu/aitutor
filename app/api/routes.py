@@ -1251,14 +1251,12 @@ async def extract_ocr_only(
     if len(file_bytes) > 20 * 1024 * 1024:
         raise HTTPException(400, "File quá lớn (tối đa 20MB)")
 
-    from app.ocr.ocr_strategy import get_ocr_engine
+    from app.ocr.ocr_strategy import get_ocr_engine, join_page_texts
     ocr = get_ocr_engine(ocr_engine)
     
     if file_type == "pdf":
         page_texts = await ocr.ocr_pdf(file_bytes)
-        raw_ocr = "\n\n---\n\n".join(
-            f"[Trang {i+1}]\n{text}" for i, text in enumerate(page_texts)
-        )
+        raw_ocr = join_page_texts(page_texts)
     else:
         raw_ocr = await ocr.ocr_image(file_bytes, mime, is_exam=True)
         
