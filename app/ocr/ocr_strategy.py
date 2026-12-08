@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import unicodedata
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -67,7 +68,8 @@ _SOLUTION_HEADER = re.compile(
 #   thành boundary → OCR 0 trang, mất cả đề.
 _SOLUTION_HEADER_STRONG = re.compile(
     r"""(?xim)
-    ^[\s*#\-–—•·:.\[(]*                              # trang trí đầu dòng
+    ^[\s*#\-–—•·:.|\[(]*                             # trang trí đầu dòng, ô bảng "|"
+    (?:\\[a-zA-Z]+\*?\{[\s*]*)?                      # \textbf{…} / \section*{…} (OCR ra LaTeX)
     (?:
         b[aả]ng\s+[đd][aáà]p\s+[aá]n                 # BẢNG ĐÁP ÁN
       | h[uư][ớơ]ng\s+d[aẫ]n\s+gi[aả]i               # HƯỚNG DẪN GIẢI
@@ -162,16 +164,38 @@ _FIRST_SOLUTION_PAGE = 1
 _MIN_QUESTION_CHARS_BEFORE_MARKER = 30
 
 # Dòng "HẾT" khép phần đề: "---- HẾT ----", " HẾT ", "(Hết)".
+# Cũng nhận "____HẾT____" (regex \w tính "_" là chữ) và "--- HẾT ĐỀ THI ---".
 # Phân biệt hoa/thường có chủ ý: PyMuPDF hay tách chữ "hết." cuối một câu văn
 # thành dòng riêng — chữ thường đó không phải dấu kết thúc đề.
 _END_OF_QUESTIONS_LINE = re.compile(
-    r"^[^\w\n]*(?:HẾT|Hết)(?:\s+(?:ĐỀ|đề))?[^\w\n]*$",
+    r"^(?:[^\w\n]|_)*(?:HẾT|Hết)(?:\s+(?:ĐỀ|đề)(?:\s+(?:THI|thi))?)?(?:[^\w\n]|_)*$",
     re.MULTILINE,
 )
 
 # Khi tìm toạ độ cắt, dòng ngắn hơn ngần này ký tự chữ/số (số trang "Trang
 # 5/16", ký hiệu trang trí) không được tính là nội dung câu hỏi cần giữ.
 _MIN_CHARS_OF_CONTENT_LINE = 10
+
+# Dòng mở đầu bằng mốc câu ("Câu 1.", "**Câu 2:**", "Bài 3"). Đuôi của một câu
+# vắt sang trang mới không bao giờ có mốc này — có thì đó là câu khác, hoặc
+# lời giải kiểu "Câu 1. Chọn B. …".
+_QUESTION_LINE_START = re.compile(
+    r"^(?:[^\w\n]|_)*(?:câu|bài)\s*\d{1,3}\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+# Dải mép trên/dưới trang (tỉ lệ chiều cao) — nơi header/footer/watermark chạy
+# lặp nằm. Xem _locate_question_end.
+_PAGE_EDGE_BAND = 0.1
+
+
+def _page_text(page) -> str:
+    """Text của trang, chuẩn hoá NFC.
+
+    Một số PDF lưu tiếng Việt dạng tổ hợp (NFD: "E" + dấu mũ + dấu sắc) — khi
+    đó "HẾT", "BẢNG ĐÁP ÁN"… viết sẵn trong regex (dạng NFC) không bao giờ khớp.
+    """
+    return unicodedata.normalize("NFC", page.get_text("text")).strip()
 
 
 def _alnum_chars(text: str) -> int:
@@ -182,11 +206,18 @@ def _alnum_chars(text: str) -> int:
 def _questions_end_mid_page(raw: str) -> bool:
     """Trang có dòng "HẾT" mà phía trước vẫn còn phần câu hỏi?
 
-    Dấu hiệu câu cuối của đề vắt sang trang này rồi mới kết thúc.
+    Dấu hiệu câu cuối của đề vắt sang trang này rồi mới kết thúc. Phía trước
+    "HẾT" phải đủ dài VÀ không có dòng nào mở đầu bằng mốc "Câu N": trang lời
+    giải không tiêu đề ("Câu 1. Chọn B. Ta có …") gói gọn trong một trang rồi
+    khép bằng "HẾT" cũng có rất nhiều chữ đứng trước dòng HẾT.
     """
     match = _END_OF_QUESTIONS_LINE.search(raw)
-    return bool(match) and (
-        _alnum_chars(raw[: match.start()]) >= _MIN_QUESTION_CHARS_BEFORE_MARKER
+    if not match:
+        return False
+    before = raw[: match.start()]
+    return (
+        _alnum_chars(before) >= _MIN_QUESTION_CHARS_BEFORE_MARKER
+        and not _QUESTION_LINE_START.search(before)
     )
 
 
@@ -262,7 +293,7 @@ def _detect_solution_marker_page(doc, n: int) -> _SolutionMarker | None:
         nào khớp.
     """
     for page_num in range(_FIRST_SOLUTION_PAGE, n):
-        raw = doc[page_num].get_text("text").strip()
+        raw = _page_text(doc[page_num])
         if len(raw) < _MIN_CHARS_FOR_SOLUTION_CHECK:
             continue
 
@@ -305,10 +336,13 @@ def _detect_solution_marker_page(doc, n: int) -> _SolutionMarker | None:
 
 
 def detect_solution_boundary(doc, max_pages: int) -> int:
-    """Số trang đầu của PDF chứa câu hỏi — OCR trang 0 … kết quả-1.
+    """Số trang đầu của PDF chứa câu hỏi, ước lượng CHỈ từ text (không cần
+    toạ độ) — OCR trang 0 … kết quả-1.
 
     Trang cuối trong số đó có thể chỉ có câu hỏi ở phần trên (phần giải bắt
-    đầu giữa trang); dùng :func:`detect_question_range` để biết chỗ cắt.
+    đầu giữa trang). Pipeline dùng :func:`detect_question_range`: nó xét thêm
+    toạ độ ở trang đó, nên có thể ra ít hơn một trang (phía trên dấu hiệu chỉ
+    là header/footer) và biết chỗ cắt.
     Bằng ``min(len(doc), max_pages)`` nếu không tìm thấy phần giải.
     """
     return _detect_question_pages(doc, max_pages)[0]
@@ -323,46 +357,138 @@ def detect_question_range(doc, max_pages: int) -> QuestionRange:
     if not partial:
         return QuestionRange(n_pages)
 
-    cut_y = _locate_question_end_y(doc[n_pages - 1])
-    if cut_y is None:
+    # Trang ranh giới luôn >= trang 2 (xem _FIRST_SOLUTION_PAGE) → có trang trước.
+    page_idx = n_pages - 1
+    prev_page = doc[page_idx - 1] if page_idx >= 1 else None
+    end = _locate_question_end(doc[page_idx], prev_page)
+    if not end.has_questions:
         logger.info(
-            "📐 Trang %d: phần giải bắt đầu giữa trang nhưng không cắt ngang được "
-            "(bố cục nhiều cột?) → lấy cả trang",
+            "📐 Trang %d: phía trên dấu hiệu phần giải chỉ có header/footer "
+            "→ phần giải bắt đầu đầu trang, bỏ cả trang",
             n_pages,
         )
-    return QuestionRange(n_pages, cut_y)
+        return QuestionRange(n_pages - 1)
+    if end.cut_y is None:
+        logger.info(
+            "📐 Trang %d: phần giải bắt đầu giữa trang nhưng không cắt ngang được "
+            "(bố cục nhiều cột / trang xoay?) → lấy cả trang",
+            n_pages,
+        )
+    return QuestionRange(n_pages, end.cut_y)
 
 
-def _locate_question_end_y(page) -> float | None:
-    """Toạ độ y nơi phần câu hỏi kết thúc, trên trang mà phần giải bắt đầu
-    giữa trang.
+class _TextLine(NamedTuple):
+    y0: float
+    y1: float
+    text: str
+    horizontal: bool
 
-    Là mép trên của dòng ĐẦU TIÊN (theo thứ tự text) là dòng "HẾT" hoặc tiêu
-    đề mạnh của phần giải. Trả None — tức lấy cả trang — nếu không có dòng
-    đó, hoặc nếu một dòng nội dung đứng TRƯỚC nó trong thứ tự text lại nằm
-    THẤP hơn nó: đó là đề 2 cột với tiêu đề ở cột phải, cắt ngang sẽ mất câu
-    hỏi ở cuối cột trái.
-    """
-    lines: list[tuple[float, float, str]] = []
+    @property
+    def mid_y(self) -> float:
+        return (self.y0 + self.y1) / 2
+
+
+def _text_lines(page) -> list[_TextLine]:
+    """Các dòng chữ của trang, theo thứ tự text (thứ tự trong content stream)."""
+    lines: list[_TextLine] = []
     for block in page.get_text("dict")["blocks"]:
         if block.get("type") != 0:
             continue
         for line in block.get("lines", []):
-            text = "".join(span["text"] for span in line.get("spans", [])).strip()
-            if text:
-                lines.append((line["bbox"][1], line["bbox"][3], text))
+            text = unicodedata.normalize(
+                "NFC", "".join(span["text"] for span in line.get("spans", [])),
+            ).strip()
+            if not text:
+                continue
+            dir_x, dir_y = line.get("dir", (1.0, 0.0))
+            lines.append(_TextLine(
+                line["bbox"][1], line["bbox"][3], text,
+                horizontal=dir_x > 0.99 and abs(dir_y) < 0.01,
+            ))
+    return lines
 
-    for idx, (y0, _y1, text) in enumerate(lines):
-        if not (_END_OF_QUESTIONS_LINE.search(text) or _SOLUTION_HEADER_STRONG.search(text)):
+
+def _running_text_key(text: str) -> str:
+    """Khoá so header/footer giữa hai trang: chỉ giữ chữ cái. Bỏ chữ số vì
+    số trang đổi theo trang ("Trang 4/8" → "Trang 5/8")."""
+    return "".join(ch for ch in text.lower() if ch.isalpha())
+
+
+class _QuestionEnd(NamedTuple):
+    has_questions: bool        # phía trên dấu hiệu có nội dung câu hỏi thật
+    cut_y: float | None        # None = không cắt ngang được → lấy cả trang
+
+
+def _locate_question_end(page, prev_page=None) -> _QuestionEnd:
+    """Trên trang mà TEXT cho thấy phần giải bắt đầu giữa trang: xác nhận
+    bằng toạ độ, và tìm chỗ phần câu hỏi kết thúc.
+
+    Dấu hiệu là dòng ĐẦU TIÊN (theo thứ tự text) là dòng "HẾT" hoặc tiêu đề
+    mạnh của phần giải. Ba kết quả:
+
+    - ``has_questions=False`` — phía trên dấu hiệu chỉ có header/footer: phần
+      giải bắt đầu ở đầu trang, bỏ cả trang. Thứ tự text không nói được điều
+      này: PDF ghi header/footer/watermark lên ĐẦU content stream thì phía
+      trước tiêu đề luôn "có chữ", dù tiêu đề nằm sát đỉnh trang.
+    - ``cut_y=None`` — không cắt ngang được → lấy cả trang: đề 2 cột (dòng nội
+      dung đứng TRƯỚC dấu hiệu theo thứ tự text lại nằm THẤP hơn nó: tiêu đề ở
+      cột phải, cột trái còn câu hỏi), trang bị xoay, hoặc không thấy dòng
+      dấu hiệu.
+    - còn lại — ``cut_y`` là mép trên dòng dấu hiệu.
+
+    Không bao giờ được tính là nội dung: chữ xoay (watermark chéo, nhãn dọc
+    lề), dòng ở dải mép trang mà (bỏ chữ số) cũng có ở ``prev_page`` (header/
+    footer chạy lặp), và dòng nằm dưới dấu hiệu trong dải footer.
+    """
+    if page.rotation:
+        # get_text trả toạ độ của trang CHƯA xoay, còn clip lúc render tính
+        # theo trang ĐÃ xoay — cắt ngang theo y sẽ cắt nhầm dải.
+        return _QuestionEnd(True, None)
+
+    height = page.rect.height
+    footer_top = height * (1 - _PAGE_EDGE_BAND)
+    prev_keys = (
+        {_running_text_key(line.text) for line in _text_lines(prev_page)}
+        if prev_page is not None else set()
+    )
+
+    def is_running_element(line: _TextLine) -> bool:
+        """Header/footer/watermark lặp lại mọi trang, không phải nội dung."""
+        if not line.horizontal:
+            return True
+        at_edge = line.mid_y < height * _PAGE_EDGE_BAND or line.mid_y > footer_top
+        return at_edge and _running_text_key(line.text) in prev_keys
+
+    lines = [line for line in _text_lines(page) if not is_running_element(line)]
+    for idx, marker in enumerate(lines):
+        if not (
+            _END_OF_QUESTIONS_LINE.search(marker.text)
+            or _SOLUTION_HEADER_STRONG.search(marker.text)
+        ):
             continue
-        for prev_y0, prev_y1, prev_text in lines[:idx]:
-            if (
-                (prev_y0 + prev_y1) / 2 > y0
-                and _alnum_chars(prev_text) >= _MIN_CHARS_OF_CONTENT_LINE
-            ):
-                return None
-        return y0
-    return None
+
+        cut_y = marker.y0
+        question_chars = 0
+        two_columns = False
+        for line in lines[:idx]:
+            if line.mid_y < cut_y:
+                question_chars += _alnum_chars(line.text)
+            elif line.mid_y <= footer_top:
+                # Đứng trước dấu hiệu mà lại nằm thấp hơn, và không phải
+                # footer: cột trái của đề 2 cột (tiêu đề ở cột phải).
+                question_chars += _alnum_chars(line.text)
+                two_columns = two_columns or (
+                    _alnum_chars(line.text) >= _MIN_CHARS_OF_CONTENT_LINE
+                )
+            # còn lại: nằm ở dải footer → footer ghi sớm trong content stream.
+
+        if question_chars < _MIN_QUESTION_CHARS_BEFORE_MARKER:
+            return _QuestionEnd(False, None)
+        return _QuestionEnd(True, None if two_columns else cut_y)
+
+    # Text thấy dấu hiệu nhưng không dòng nào khớp (PyMuPDF chia dòng khác
+    # nhau giữa 2 chế độ) → an toàn: lấy cả trang.
+    return _QuestionEnd(True, None)
 
 
 def _detect_question_pages(doc, max_pages: int) -> tuple[int, bool]:
@@ -414,7 +540,7 @@ def _detect_question_pages(doc, max_pages: int) -> tuple[int, bool]:
     # ── Pass 2: structure scan ───────────────────────────────────────────
     for page_num in range(scan_limit):
         page = doc[page_num]
-        raw = page.get_text("text").strip()
+        raw = _page_text(page)
 
         if len(raw) < _MIN_CHARS_FOR_SOLUTION_CHECK:
             continue
@@ -466,7 +592,7 @@ def _detect_question_pages(doc, max_pages: int) -> tuple[int, bool]:
 
         # Câu cuối có thể vắt sang trang kế. Có dòng "HẾT" với phần đề đứng
         # trước nó ở trang kế → câu hỏi kết thúc GIỮA trang đó, phải giữ trang.
-        partial = _questions_end_mid_page(doc[boundary].get_text("text").strip())
+        partial = _questions_end_mid_page(_page_text(doc[boundary]))
         n_question_pages = boundary + 1 if partial else boundary
         logger.info(
             "📌 [%s] %s tại trang %d%s → OCR 1→%d.",
@@ -633,7 +759,9 @@ class OCRStrategy(ABC):
 
         text, is_end = raw, False
         if _END_OF_EXAM_TAG in text:
-            text, is_end = text.replace(_END_OF_EXAM_TAG, "").strip(), True
+            # Prompt bảo đặt thẻ NGAY SAU phần đề → mọi thứ phía sau thẻ (bảng
+            # đáp án, lời giải mà VLM vẫn lỡ chép) không thuộc đề.
+            text, is_end = text.split(_END_OF_EXAM_TAG, 1)[0].strip(), True
 
         # Lưới an toàn khi VLM chép cả tiêu đề phần giải và phần sau nó (đề
         # scan không có text layer để dò trước; trang ranh giới không cắt

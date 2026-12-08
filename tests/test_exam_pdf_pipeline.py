@@ -14,6 +14,7 @@ Trước khi sửa, hai file sau cùng đều bị OCR trọn vẹn cả phần 
 from __future__ import annotations
 
 import os
+import unicodedata
 
 import pytest
 
@@ -23,7 +24,8 @@ fitz = pytest.importorskip("fitz", reason="PyMuPDF chưa được cài")
 from app.ocr.image_extractor import extract_images_from_pdf  # noqa: E402
 from app.ocr.ocr_strategy import (  # noqa: E402
     OCRStrategy,
-    _locate_question_end_y,
+    QuestionRange,
+    _locate_question_end,
     detect_question_range,
     detect_solution_boundary,
     is_answer_key_page,
@@ -179,6 +181,15 @@ _SOLUTION_WITHOUT_HEADER = (
     ("------ HẾT ------\n" + _SOLUTION_WITHOUT_HEADER, 2),
     # Chữ "hết." thường (PyMuPDF tách dòng giữa câu văn) không phải dấu hết đề.
     ("Vòi nước chảy cho tới khi bể cạn\nhết.\n" + _SOLUTION_WITHOUT_HEADER, 2),
+    # Trang lời giải KHÔNG tiêu đề, gói trong một trang rồi khép bằng "HẾT":
+    # trước HẾT rất nhiều chữ, nhưng có mốc "Câu N" → không phải đuôi câu hỏi.
+    (_SOLUTION_WITHOUT_HEADER + "\n------ HẾT ------", 2),
+    # Các kiểu dòng HẾT khác: gạch dưới, "HẾT ĐỀ THI", text dạng tổ hợp (NFD).
+    (_LAST_QUESTION_TAIL + "\n________HẾT________\n" + _SOLUTION_WITHOUT_HEADER, 3),
+    (_LAST_QUESTION_TAIL + "\n--- HẾT ĐỀ THI ---\n" + _SOLUTION_WITHOUT_HEADER, 3),
+    (unicodedata.normalize(
+        "NFD", _LAST_QUESTION_TAIL + "\n HẾT \n" + _SOLUTION_WITHOUT_HEADER,
+    ), 3),
 ])
 def test_structure_boundary_keeps_last_question_straddling_next_page(page3, expected):
     """Signal "PHẦN III + Câu 6" coi trang sau trang chứa Câu 6 là đầu phần
@@ -231,11 +242,12 @@ def test_cut_y_is_top_of_solution_header_on_single_column_page():
         (50, 170, "1.B 2.C 3.D 4.A 5.B 6.C 7.D 8.A"),
     ])
     try:
-        cut_y = _locate_question_end_y(page)
+        end = _locate_question_end(page)
     finally:
         doc.close()
 
-    assert cut_y is not None and 100 < cut_y < 140
+    assert end.has_questions
+    assert end.cut_y is not None and 100 < end.cut_y < 140
 
 
 def test_cut_y_refused_when_header_sits_in_right_column():
@@ -250,7 +262,112 @@ def test_cut_y_refused_when_header_sits_in_right_column():
         (320, 330, "1.B 2.C 3.D"),
     ])
     try:
-        assert _locate_question_end_y(page) is None
+        assert _locate_question_end(page) == (True, None)
+    finally:
+        doc.close()
+
+
+def test_two_columns_with_header_at_top_of_right_column_keep_the_page():
+    """Tiêu đề ở ĐỈNH cột phải: phía trên nó gần như không có chữ, nhưng cột
+    trái (đứng trước trong thứ tự text) vẫn là câu hỏi → giữ cả trang, không
+    được coi là "phần giải bắt đầu đầu trang"."""
+    left_column = [
+        (50, 80 + 25 * i, f"left column question text, line number {i}")
+        for i in range(25)
+    ]
+    doc, page = _page_with_lines(left_column + [
+        (320, 60, "ANSWER KEY"),
+        (320, 90, "1.B 2.C 3.D"),
+    ])
+    try:
+        assert _locate_question_end(page) == (True, None)
+    finally:
+        doc.close()
+
+
+def test_footer_written_first_does_not_block_the_cut():
+    """Footer ghi lên ĐẦU content stream: đứng trước tiêu đề theo thứ tự text
+    mà lại nằm thấp hơn — không được nhầm là cột trái của đề 2 cột."""
+    doc, page = _page_with_lines([
+        (50, 825, "Exam code 101 - Page 5 of 8 - More practice exams at example.com"),
+        (50, 80, "tail of the last question, line one of the statement"),
+        (50, 100, "compute the value of a + 2b."),
+        (250, 140, "ANSWER KEY"),
+        (50, 170, "1.B 2.C 3.D 4.A 5.B 6.C 7.D 8.A"),
+    ])
+    try:
+        end = _locate_question_end(page)
+    finally:
+        doc.close()
+
+    assert end.has_questions
+    assert end.cut_y is not None and 100 < end.cut_y < 140
+
+
+def test_rotated_page_is_never_cut():
+    """Toạ độ text là của trang chưa xoay, clip lúc render thì theo trang đã
+    xoay → cắt ngang sẽ cắt nhầm dải, nên lấy cả trang."""
+    doc, page = _page_with_lines([
+        (50, 80, "tail of the last question, line one of the statement"),
+        (250, 140, "ANSWER KEY"),
+    ])
+    try:
+        page.set_rotation(90)
+        assert _locate_question_end(page) == (True, None)
+    finally:
+        doc.close()
+
+
+def _exam_with_boundary_page(page3_lines, running=None):
+    """Trang 1–2: câu hỏi; trang 3: các dòng cho trước (đúng thứ tự text);
+    trang 4: lời giải. ``running`` = (y, mẫu có ``{n}``) ghi ở trang 1–2 như
+    header/footer chạy lặp (số trang đổi theo trang)."""
+    doc = fitz.open()
+    for n in (1, 2):
+        page = doc.new_page(width=595, height=842)
+        for i in range(12):
+            page.insert_text(
+                (50, 90 + 40 * i), f"Question {n}.{i}: compute the expression below.",
+                fontsize=11,
+            )
+        if running:
+            page.insert_text((50, running[0]), running[1].format(n=n), fontsize=9)
+    page = doc.new_page(width=595, height=842)
+    for x, y, text in page3_lines:
+        page.insert_text((x, y), text, fontsize=11)
+    doc.new_page(width=595, height=842).insert_text((50, 90), "1.B 2.C 3.D", fontsize=11)
+    return doc
+
+
+_FOOTER = (825, "Exam code 101 - Page {n} of 8 - More practice exams at example.com")
+_HEADER = (30, "Example High School - Mock exam - Mathematics - Page {n}")
+
+
+@pytest.mark.parametrize("running,on_previous_pages", [
+    (_FOOTER, True),
+    (_FOOTER, False),   # footer chỉ có ở trang 3: vẫn nằm trong dải footer
+    (_HEADER, True),
+])
+def test_running_element_written_first_does_not_keep_solution_page(
+    running, on_previous_pages,
+):
+    """Header/footer ghi lên ĐẦU content stream → text thấy >= 30 chữ đứng
+    trước "ANSWER KEY" dù tiêu đề nằm sát đỉnh trang 3. Trước đây: footer làm
+    cả trang lời giải bị OCR; header thì OCR một dải ảnh chỉ có header."""
+    y, template = running
+    doc = _exam_with_boundary_page(
+        [
+            (50, y, template.format(n=3)),
+            (250, 60, "ANSWER KEY"),
+            (50, 90, "1.B 2.C 3.D 4.A 5.B 6.C 7.D 8.A"),
+        ],
+        running=running if on_previous_pages else None,
+    )
+    try:
+        # Chỉ nhìn text: nghi phần giải bắt đầu GIỮA trang 3 …
+        assert detect_solution_boundary(doc, max_pages=20) == 3
+        # … toạ độ cho thấy phía trên tiêu đề không có câu hỏi → bỏ cả trang.
+        assert detect_question_range(doc, max_pages=20) == QuestionRange(2)
     finally:
         doc.close()
 
@@ -566,14 +683,19 @@ async def test_ocr_pdf_only_reads_question_pages():
     assert boundary_height < full_height / 4
 
 
-async def test_ocr_text_is_cut_at_solution_header():
+@pytest.mark.parametrize("header", [
+    "**BẢNG ĐÁP ÁN**",
+    "| BẢNG ĐÁP ÁN |",                 # VLM chép tiêu đề thành ô bảng markdown
+    "\\textbf{HƯỚNG DẪN GIẢI}",        # VLM chép tiêu đề thành LaTeX
+])
+async def test_ocr_text_is_cut_at_solution_header(header):
     """Lưới an toàn khi VLM chép luôn tiêu đề phần giải (đề scan, trang không
     cắt ngang được): bỏ từ tiêu đề trở đi và dừng OCR. Trang 1 được miễn vì
     hay có tiêu đề bìa kiểu "… hướng dẫn giải chi tiết"."""
     raw = open(_pdf_path("03a1a1a17294463cb4667ef9b6c3b34b.pdf"), "rb").read()
 
     cover = "ĐỀ THI THỬ TỐT NGHIỆP THPT\nHƯỚNG DẪN GIẢI CHI TIẾT\n" + _GOOD_PAGE
-    page2 = _GOOD_PAGE + "\n\n**BẢNG ĐÁP ÁN**\n| 1.B | 2.C | 3.D |"
+    page2 = _GOOD_PAGE + f"\n\n{header}\n| 1.B | 2.C | 3.D |"
     engine = _FakeOCR(responses=[cover, page2, _GOOD_PAGE, _GOOD_PAGE])
 
     pages = await engine.ocr_pdf(raw)
@@ -683,16 +805,19 @@ async def test_cloud_ocr_falls_back_when_detail_rejected(monkeypatch):
 
 
 async def test_ocr_pdf_stops_at_end_of_exam_marker():
-    """Thẻ <END_OF_EXAM> từ VLM phải cắt luồng và bị gỡ khỏi text trả về."""
+    """Thẻ <END_OF_EXAM> từ VLM phải cắt luồng và bị gỡ khỏi text trả về —
+    kèm mọi thứ VLM lỡ chép SAU thẻ (prompt bảo đặt thẻ ngay sau phần đề)."""
     raw = open(_pdf_path("03a1a1a17294463cb4667ef9b6c3b34b.pdf"), "rb").read()
 
-    engine = _FakeOCR(responses=[_GOOD_PAGE, _GOOD_PAGE + "<END_OF_EXAM>", _GOOD_PAGE, _GOOD_PAGE])
+    leaked_key = "\n| 1.B | 2.C | 3.D |\nCâu 1. Chọn B vì đạo hàm dương."
+    engine = _FakeOCR(responses=[
+        _GOOD_PAGE, _GOOD_PAGE + "<END_OF_EXAM>" + leaked_key, _GOOD_PAGE, _GOOD_PAGE,
+    ])
 
     pages = await engine.ocr_pdf(raw)
 
     assert len(engine.calls) == 2, "Không dừng ngay khi gặp <END_OF_EXAM>"
-    assert len(pages) == 2
-    assert all("<END_OF_EXAM>" not in p for p in pages)
+    assert pages == [_GOOD_PAGE, _GOOD_PAGE.strip()]
 
 
 def test_fallback_split_emits_full_schema():
