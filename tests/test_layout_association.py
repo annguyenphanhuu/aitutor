@@ -28,7 +28,7 @@ EXAM_DIR = os.path.join(
 )
 
 PDF_A = "03a1a1a17294463cb4667ef9b6c3b34b.pdf"   # Thái Bình — 4 trang câu hỏi
-PDF_C = "9f2d1b536eaa4ab29d8d28f4dadfbb60.pdf"   # Quảng Ninh — 4 trang câu hỏi
+PDF_C = "9f2d1b536eaa4ab29d8d28f4dadfbb60.pdf"   # Quảng Ninh — 4 trang câu hỏi trọn (+ đuôi Câu 6 ở đầu trang 5)
 
 # Số trang câu hỏi (đã xác nhận ở test_exam_pdf_pipeline.py)
 QUESTION_PAGES = 4

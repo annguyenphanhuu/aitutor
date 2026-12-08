@@ -83,6 +83,11 @@ class PdfVisuals:
     figures_by_question: dict = field(default_factory=dict)       # anchor.key → [figure]
 
 
+def _in_solution_part(page_num: int, y: float, n_pages: int, cut_y: float | None) -> bool:
+    """Điểm (trang 0-indexed, toạ độ y) nằm ở phần giải của trang ranh giới?"""
+    return cut_y is not None and page_num == n_pages - 1 and y >= cut_y
+
+
 def _render_pages_and_extract_images(pdf_bytes: bytes, n_pages: int | None) -> PdfVisuals:
     """Render ảnh từng trang, tách hình rời, và gán hình vào đúng câu hỏi.
 
@@ -107,18 +112,30 @@ def _render_pages_and_extract_images(pdf_bytes: bytes, n_pages: int | None) -> P
         return visuals
 
     doc = None
+    # Trang câu hỏi cuối có thể chỉ có câu hỏi ở phần trên — nửa dưới là bảng
+    # đáp án / lời giải. cut_y = nơi phần câu hỏi kết thúc trên trang đó.
+    cut_y: float | None = None
     try:
+        from app.ocr.ocr_strategy import detect_question_range, render_page_png
+
         doc = fitz.open(stream=pdf_bytes, filetype="pdf")
 
+        # Luôn dò lại (miễn phí, chỉ đọc text layer): ngoài số trang còn cần
+        # chỗ cắt ở trang ranh giới, thứ mà danh sách text OCR không mang theo.
+        question_range = detect_question_range(doc, settings.MAX_EXAM_PAGES)
         if n_pages is None:
-            from app.ocr.ocr_strategy import detect_solution_boundary
-
-            n_pages = detect_solution_boundary(doc, settings.MAX_EXAM_PAGES)
+            n_pages = question_range.n_pages
+        # Chỉ cắt khi trang cuối đang xét ĐÚNG là trang ranh giới — OCR có thể
+        # đã dừng sớm hơn nhờ <END_OF_EXAM>.
+        if n_pages == question_range.n_pages:
+            cut_y = question_range.last_page_cut_y
 
         n_render_pages = min(len(doc), n_pages)
         for pg_num in range(n_render_pages):
-            pix = doc[pg_num].get_pixmap(dpi=PAGE_RENDER_DPI)
-            visuals.page_images[pg_num + 1] = pix.tobytes("png")
+            clip_bottom = cut_y if pg_num == n_pages - 1 else None
+            visuals.page_images[pg_num + 1] = render_page_png(
+                doc, pg_num, PAGE_RENDER_DPI, clip_bottom,
+            )
         logger.info("📸 Rendered %d page images for Vision", len(visuals.page_images))
     except Exception as e:
         logger.warning("⚠️ Page image rendering failed: %s", e)
@@ -131,7 +148,13 @@ def _render_pages_and_extract_images(pdf_bytes: bytes, n_pages: int | None) -> P
         from app.ocr.image_extractor import extract_images_from_pdf
 
         # max_pages phải khớp số trang OCR, nếu không hình ở trang cuối bị mất.
-        visuals.extracted_images = extract_images_from_pdf(pdf_bytes, max_pages=n_pages)
+        images = extract_images_from_pdf(pdf_bytes, max_pages=n_pages)
+        # Hình nằm dưới chỗ cắt là của phần giải (bảng đáp án vẽ bằng vector
+        # được nhận là "graph") — không được gán làm hình của câu cuối.
+        visuals.extracted_images = [
+            img for img in images
+            if not _in_solution_part(img.page_num, img.bbox[1], n_pages, cut_y)
+        ]
         logger.info("📸 Extracted %d standalone images from PDF", len(visuals.extracted_images))
     except Exception as e:
         logger.warning("⚠️ Image extraction failed: %s", e)
@@ -145,7 +168,11 @@ def _render_pages_and_extract_images(pdf_bytes: bytes, n_pages: int | None) -> P
                 extract_question_anchors,
             )
 
-            visuals.anchors = extract_question_anchors(doc, n_pages)
+            # Phần lời giải lặp lại "Câu 1:", "Câu 2:"… — bỏ mốc dưới chỗ cắt.
+            visuals.anchors = [
+                anchor for anchor in extract_question_anchors(doc, n_pages)
+                if not _in_solution_part(anchor.page_num, anchor.y, n_pages, cut_y)
+            ]
             visuals.figures_by_question = associate_figures_to_questions(
                 doc, visuals.extracted_images, n_pages, anchors=visuals.anchors,
             )

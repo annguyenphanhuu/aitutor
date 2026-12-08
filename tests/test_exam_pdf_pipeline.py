@@ -4,7 +4,8 @@ Toàn bộ test ở đây OFFLINE — chỉ dùng PyMuPDF, không gọi Vision A
 
 Ba PDF trong repo phủ đúng ba dạng đề khó:
   • 03a1…  digital, tiêu đề "HƯỚNG DẪN GIẢI CHI TIẾT" ở ĐẦU trang 5
-  • 9f2d…  digital, "BẢNG ĐÁP ÁN" nằm GIỮA trang 5 (ngay sau chữ HẾT)
+  • 9f2d…  digital, "BẢNG ĐÁP ÁN" nằm GIỮA trang 5 (ngay sau chữ HẾT) — phía
+           trên nó là đuôi Câu 6 Phần III (phần đề hỏi "hãy tính giá trị …")
   • 4115…  SCAN (4 trang đầu không có text layer), bảng đáp án thuần số ở trang 5
 
 Trước khi sửa, hai file sau cùng đều bị OCR trọn vẹn cả phần lời giải.
@@ -22,6 +23,8 @@ fitz = pytest.importorskip("fitz", reason="PyMuPDF chưa được cài")
 from app.ocr.image_extractor import extract_images_from_pdf  # noqa: E402
 from app.ocr.ocr_strategy import (  # noqa: E402
     OCRStrategy,
+    _locate_question_end_y,
+    detect_question_range,
     detect_solution_boundary,
     is_answer_key_page,
     is_ocr_error,
@@ -36,7 +39,8 @@ EXAM_DIR = os.path.join(
 REAL_EXAMS = [
     ("03a1a1a17294463cb4667ef9b6c3b34b.pdf", 15, 4),
     ("41158149ae5a40ec9e7635e4ea4eb815.pdf", 8, 4),
-    ("9f2d1b536eaa4ab29d8d28f4dadfbb60.pdf", 16, 4),
+    # Trang 5 có đuôi Câu 6 phía trên "BẢNG ĐÁP ÁN" → phải OCR (phần trên).
+    ("9f2d1b536eaa4ab29d8d28f4dadfbb60.pdf", 16, 5),
 ]
 
 
@@ -134,14 +138,121 @@ def test_strong_header_inside_sentence_is_ignored():
     assert detect_solution_boundary(doc, max_pages=20) == 3
 
 
-def test_strong_header_as_its_own_line_mid_page_is_detected():
-    """Dòng "BẢNG ĐÁP ÁN" giữa trang (sau chữ HẾT) vẫn phải bắt được."""
+def test_strong_header_mid_page_keeps_the_questions_above_it():
+    """Dòng "BẢNG ĐÁP ÁN" giữa trang (sau chữ HẾT) vẫn phải bắt được, NHƯNG
+    trang đó vẫn là trang câu hỏi: bỏ cả trang thì mất các câu phía trên."""
     doc = [
         _FakePage(_QUESTION_BODY),
         _FakePage(_QUESTION_BODY + "\n------ HẾT ------\n**BẢNG ĐÁP ÁN**\n1A 2B 3C"),
         _FakePage("Lời giải\nabc\nLời giải\nxyz"),
     ]
-    assert detect_solution_boundary(doc, max_pages=20) == 1
+    assert detect_solution_boundary(doc, max_pages=20) == 2
+
+
+def test_strong_header_at_page_top_skips_the_whole_page():
+    """Phía trước tiêu đề chỉ có dòng "HẾT" → câu hỏi đã hết ở trang trước."""
+    doc = [
+        _FakePage(_QUESTION_BODY),
+        _FakePage(_QUESTION_BODY),
+        _FakePage("------ HẾT ------\nBẢNG ĐÁP ÁN\n1A 2B 3C 4D 5A 6B"),
+    ]
+    assert detect_solution_boundary(doc, max_pages=20) == 2
+
+
+# ── Boundary: câu cuối vắt sang trang kế (structure signal) ──────────────────
+
+_PHAN3_PAGE = "PHẦN III. Câu trắc nghiệm trả lời ngắn.\n" + _QUESTION_BODY
+_LAST_QUESTION_TAIL = (
+    "tại điểm B nằm trên đường thẳng d. Biết BC có một véc tơ chỉ phương\n"
+    "u = (2; a; b), hãy tính giá trị a + 2b."
+)
+_SOLUTION_WITHOUT_HEADER = (
+    "Câu 1. Chọn B.\nTa có x = 2 nên giá trị cần tìm bằng 4.\n"
+    "Câu 2. Chọn C.\nXét hàm số trên đoạn đã cho, ta được kết quả."
+)
+
+
+@pytest.mark.parametrize("page3,expected", [
+    # Đuôi Câu 6 + "HẾT" ở trang 3 → trang 3 là trang câu hỏi (phần trên).
+    (_LAST_QUESTION_TAIL + "\n HẾT \n" + _SOLUTION_WITHOUT_HEADER, 3),
+    # "HẾT" ngay đầu trang 3 → câu hỏi đã hết ở trang 2.
+    ("------ HẾT ------\n" + _SOLUTION_WITHOUT_HEADER, 2),
+    # Chữ "hết." thường (PyMuPDF tách dòng giữa câu văn) không phải dấu hết đề.
+    ("Vòi nước chảy cho tới khi bể cạn\nhết.\n" + _SOLUTION_WITHOUT_HEADER, 2),
+])
+def test_structure_boundary_keeps_last_question_straddling_next_page(page3, expected):
+    """Signal "PHẦN III + Câu 6" coi trang sau trang chứa Câu 6 là đầu phần
+    giải — sai khi Câu 6 vắt sang trang đó (đề 9f2d). Dòng "HẾT" có phần đề
+    đứng trước cho biết câu cuối kết thúc giữa trang kế."""
+    doc = [
+        _FakePage(_QUESTION_BODY),
+        _FakePage(_PHAN3_PAGE),
+        _FakePage(page3),
+        _FakePage(_SOLUTION_WITHOUT_HEADER),
+    ]
+    assert detect_solution_boundary(doc, max_pages=20) == expected
+
+
+# ── Toạ độ cắt ở trang ranh giới ──────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("name,_total,expected_pages", REAL_EXAMS)
+def test_question_range_cuts_only_the_mid_page_boundary(name, _total, expected_pages):
+    doc = fitz.open(_pdf_path(name))
+    try:
+        question_range = detect_question_range(doc, max_pages=20)
+    finally:
+        doc.close()
+
+    assert question_range.n_pages == expected_pages
+    if name.startswith("9f2d"):
+        # Trang 5: đuôi Câu 6 kết thúc ở y≈59, bảng đáp án (vector) bắt đầu ở
+        # y≈167 → cắt ở dòng "HẾT" nằm giữa hai mốc đó.
+        assert question_range.last_page_cut_y is not None
+        assert 59 < question_range.last_page_cut_y < 167
+    else:
+        assert question_range.last_page_cut_y is None
+
+
+def _page_with_lines(lines: list[tuple[float, float, str]]):
+    """Trang PDF thật, ghi các dòng theo đúng thứ tự cho trước (= thứ tự text)."""
+    doc = fitz.open()
+    page = doc.new_page(width=595, height=842)
+    for x, y, text in lines:
+        page.insert_text((x, y), text, fontsize=11)
+    return doc, page
+
+
+def test_cut_y_is_top_of_solution_header_on_single_column_page():
+    doc, page = _page_with_lines([
+        (50, 80, "tail of the last question, line one of the statement"),
+        (50, 100, "compute the value of a + 2b."),
+        (250, 140, "ANSWER KEY"),
+        (50, 170, "1.B 2.C 3.D 4.A 5.B 6.C 7.D 8.A"),
+    ])
+    try:
+        cut_y = _locate_question_end_y(page)
+    finally:
+        doc.close()
+
+    assert cut_y is not None and 100 < cut_y < 140
+
+
+def test_cut_y_refused_when_header_sits_in_right_column():
+    """Đề 2 cột, tiêu đề ở cột phải: cột trái còn câu hỏi phía dưới tiêu đề
+    → không được cắt ngang (trả None = lấy cả trang)."""
+    left_column = [
+        (50, 80 + 25 * i, f"left column question text, line number {i}")
+        for i in range(25)
+    ]
+    doc, page = _page_with_lines(left_column + [
+        (320, 300, "ANSWER KEY"),
+        (320, 330, "1.B 2.C 3.D"),
+    ])
+    try:
+        assert _locate_question_end_y(page) is None
+    finally:
+        doc.close()
 
 
 # ── Answer-key grid detection ─────────────────────────────────────────────────
@@ -426,10 +537,12 @@ class _FakeOCR(OCRStrategy):
 
     def __init__(self, responses: list[str] | None = None):
         self.calls: list[tuple[int, str | None]] = []   # (kích thước ảnh, detail)
+        self.images: list[bytes] = []
         self.responses = responses or []
 
     async def ocr_image(self, image_bytes, mime_type="image/jpeg", is_exam=False, detail=None) -> str:
         self.calls.append((len(image_bytes), detail))
+        self.images.append(image_bytes)
         if self.responses:
             return self.responses.pop(0)
         return _GOOD_PAGE
@@ -443,8 +556,30 @@ async def test_ocr_pdf_only_reads_question_pages():
     engine = _FakeOCR()
     pages = await engine.ocr_pdf(raw)
 
-    assert len(engine.calls) == 4, f"OCR {len(engine.calls)} trang, kỳ vọng 4"
-    assert len(pages) == 4
+    assert len(engine.calls) == 5, f"OCR {len(engine.calls)} trang, kỳ vọng 5"
+    assert len(pages) == 5
+
+    # Trang 5 chỉ gửi phần trên dòng "HẾT" (đuôi Câu 6) — VLM không được
+    # thấy bảng đáp án / lời giải ở nửa dưới trang.
+    full_height = fitz.Pixmap(engine.images[3]).height
+    boundary_height = fitz.Pixmap(engine.images[4]).height
+    assert boundary_height < full_height / 4
+
+
+async def test_ocr_text_is_cut_at_solution_header():
+    """Lưới an toàn khi VLM chép luôn tiêu đề phần giải (đề scan, trang không
+    cắt ngang được): bỏ từ tiêu đề trở đi và dừng OCR. Trang 1 được miễn vì
+    hay có tiêu đề bìa kiểu "… hướng dẫn giải chi tiết"."""
+    raw = open(_pdf_path("03a1a1a17294463cb4667ef9b6c3b34b.pdf"), "rb").read()
+
+    cover = "ĐỀ THI THỬ TỐT NGHIỆP THPT\nHƯỚNG DẪN GIẢI CHI TIẾT\n" + _GOOD_PAGE
+    page2 = _GOOD_PAGE + "\n\n**BẢNG ĐÁP ÁN**\n| 1.B | 2.C | 3.D |"
+    engine = _FakeOCR(responses=[cover, page2, _GOOD_PAGE, _GOOD_PAGE])
+
+    pages = await engine.ocr_pdf(raw)
+
+    assert len(engine.calls) == 2, "Không dừng khi text OCR có tiêu đề phần giải"
+    assert pages == [cover, _GOOD_PAGE.rstrip()]
 
 
 async def test_ocr_pdf_retry_uses_original_detail():
@@ -615,7 +750,7 @@ async def test_concurrent_ocr_pdf_calls_share_the_pdf_thread():
 
     pages_a, pages_c = await asyncio.gather(engine_a.ocr_pdf(raw_a), engine_c.ocr_pdf(raw_c))
 
-    assert len(pages_a) == 4 and len(pages_c) == 4
+    assert len(pages_a) == 4 and len(pages_c) == 5
 
 
 # ── Solver: OCR text có sẵn ───────────────────────────────────────────────────
@@ -630,6 +765,24 @@ def test_visuals_without_page_count_stop_at_solution_boundary():
     raw = open(_pdf_path("9f2d1b536eaa4ab29d8d28f4dadfbb60.pdf"), "rb").read()
     visuals = _render_pages_and_extract_images(raw, None)
 
-    assert sorted(visuals.page_images) == [1, 2, 3, 4]
+    # Trang 5 là trang ranh giới: có ảnh (đuôi Câu 6) nhưng chỉ phần trên.
+    assert sorted(visuals.page_images) == [1, 2, 3, 4, 5]
+    full_height = fitz.Pixmap(visuals.page_images[4]).height
+    assert fitz.Pixmap(visuals.page_images[5]).height < full_height / 4
+    # Phần dưới trang 5 là lời giải ("Câu 1:", "Câu 2:"…) và bảng đáp án vẽ
+    # vector (bị nhận là "graph") — không được thành mốc câu hay hình của
+    # Câu 6, nếu không solver sẽ nhận luôn bảng đáp án làm hình đề bài.
     assert visuals.anchors and all(a.page_num < 4 for a in visuals.anchors)
+    assert all(f.page_num < 4 for f in visuals.extracted_images)
+
+
+def test_visuals_with_ocr_page_count_also_cut_the_boundary_page():
+    """Luồng thường: solver biết số trang từ ocr_pdf (5) — vẫn phải cắt trang
+    ranh giới như khi tự dò."""
+    from app.exam_solver.solver import _render_pages_and_extract_images
+
+    raw = open(_pdf_path("9f2d1b536eaa4ab29d8d28f4dadfbb60.pdf"), "rb").read()
+    visuals = _render_pages_and_extract_images(raw, 5)
+
+    assert fitz.Pixmap(visuals.page_images[5]).height < fitz.Pixmap(visuals.page_images[4]).height / 4
     assert all(f.page_num < 4 for f in visuals.extracted_images)
